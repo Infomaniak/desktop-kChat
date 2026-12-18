@@ -3,33 +3,22 @@
 require 'json'
 require 'net/http'
 require 'open3'
-require 'set'
 require 'time'
 
 require_relative 'sentry_refs'
 require_relative 'sentry_api'
 
 # Sentry + Redmine resolution at desktop release time (GitHub Actions).
-# "Fixes <REF>" convention (see sentry_refs.rb): resolve at the tag,
-# GET-first, fail-open, triage protected, Redmine on stable/store only.
+# Commit-based: "fixes <REF>" lives in the commit messages, the hook computes
+# the tag range locally (no GitLab API at all: hosted runners cannot reach
+# gitlab.infomaniak.ch), publishes the commits to Sentry, bookkeeps Redmine.
+# Fail-open everywhere; Redmine on stable only; rc tags skip (duplicated
+# ranges, see webapp convention).
 
-GITLAB_API_BASE = ENV['GITLAB_BASE_URL'] ? "#{ENV['GITLAB_BASE_URL']}/api/v4" : 'https://gitlab.infomaniak.ch/api/v4'
-GITLAB_ACCESS_TOKEN = ENV['GITLAB_API_TOKEN']
 # Single source of truth lives in SentryRefs (extraction and writes aligned).
 REDMINE_DOMAIN = SentryRefs::REDMINE_DOMAIN
 REDMINE_API_KEY = ENV['REDMINE_API_KEY']
 TAG = ENV['GITHUB_REF_NAME'].to_s
-
-STABLE_DELIVERY_GUARD_REPOS = ['webapp', 'desktop', 'mobile']
-
-def get_http(uri)
-  Net::HTTP.new(uri.host, uri.port).tap do |http|
-    http.use_ssl = true
-    http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-    http.open_timeout = 10
-    http.read_timeout = 60
-  end
-end
 
 def tag_kind(tag)
   return :stable if /\A\d+\.\d+\.\d+\z/.match?(tag)
@@ -52,47 +41,23 @@ def tag_commit_sha(tag)
   sha.strip
 end
 
-def gitlab_merged_mrs_between(from_sha, to_sha)
-  commits_range = `git log --format='%H' #{from_sha}..#{to_sha}`.split("\n").to_set
-  puts "desktop-resolve: #{commits_range.length} commits in range #{from_sha}..#{to_sha}"
-  return [] if commits_range.empty?
+def commits_between(from_sha, to_sha)
+  # %cI = committer date (ISO 8601): sent as the commit timestamp, Sentry uses
+  # it for its newest-first sort/cap and last_commit_id.
+  output = `git log --format='%H%x1f%cI%x1f%B%x1e' #{from_sha}..#{to_sha}`
+  raise "git log #{from_sha}..#{to_sha} failed (#{$?&.exitstatus})" unless $?&.success?
 
-  merged_after_param = nil
-  from_date = `git show -s --format=%cI '#{from_sha}'`.strip
-  if from_date && !from_date.empty?
-    merged_after_param = begin
-      (Time.parse(from_date) - 86_400).utc.iso8601
-    rescue StandardError
-      nil
-    end
-  end
+  parse_commit_blocks(output)
+end
 
-  all_mrs = []
-  page = 1
-  loop do
-    query = "state=merged&target_branch=master&per_page=100&page=#{page}"
-    query += "&merged_after=#{URI.encode_www_form_component(merged_after_param)}" if merged_after_param
-    uri = URI.parse("#{GITLAB_API_BASE}/projects/kchat%2Fdesktop/merge_requests?#{query}")
-    request = Net::HTTP::Get.new(uri.request_uri)
-    request['PRIVATE-TOKEN'] = GITLAB_ACCESS_TOKEN
-
-    response = get_http(uri).request(request)
-    raise "GitLab MRs => HTTP #{response.code}" unless response.code.to_i == 200
-
-    batch = JSON.parse(response.body)
-    break if batch.empty?
-
-    all_mrs.concat(batch)
-    page += 1
-    break if page > 20
-  end
-
-  matched = all_mrs.select do |mr|
-    sha = mr['squash_commit_sha'] || mr['merge_commit_sha']
-    sha && commits_range.include?(sha)
-  end
-  puts "desktop-resolve: #{all_mrs.length} merged MRs scanned, #{matched.length} in range"
-  matched
+# Pure (testable): parse the git log stream into commit hashes.
+# \x1e (record sep) and \x1f (field sep) as ESCAPES in source, never raw
+# bytes: raw control chars are invisible in diffs and die in copy-paste.
+def parse_commit_blocks(output)
+  output.split("\x1e").map(&:strip).reject(&:empty?).map do |block|
+    id, timestamp, message = block.split("\x1f", 3)
+    { 'id' => id.to_s.strip, 'timestamp' => timestamp.to_s, 'message' => message.to_s }
+  end.reverse
 end
 
 # --- Redmine (stable only) ---------------------------------------------------
@@ -110,64 +75,18 @@ def redmine_request(issue_id, body)
   raise "Redmine PUT issue #{issue_id} => HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
 end
 
-def leave_comment_on_redmine_ticket(issue_id, comment)
-  redmine_request(issue_id, { 'notes' => comment, 'private_notes' => false })
-end
-
-def update_redmine_ticket_status(issue_id, new_status_id)
-  redmine_request(issue_id, { 'status_id' => new_status_id })
-end
-
-def partial_delivery_blockers(issue_id, mrs_by_repo)
-  mrs_by_repo.flat_map do |repo, mrs|
-    mrs.select { |mr| SentryRefs.extract(mr['description'].to_s)[:redmine_ids].include?(issue_id.to_s) }
-       .map { |mr| "#{repo} !#{mr['iid']}" }
-  end
-end
-
-def fetch_open_mrs_by_repo(repos = STABLE_DELIVERY_GUARD_REPOS)
-  repos.each_with_object({}) do |repo, acc|
-    mrs = []
-    page = 1
-    loop do
-      uri = URI.parse("#{GITLAB_API_BASE}/projects/kchat%2F#{repo}/merge_requests?state=opened&per_page=100&page=#{page}")
-      request = Net::HTTP::Get.new(uri.request_uri)
-      request['PRIVATE-TOKEN'] = GITLAB_ACCESS_TOKEN
-      response = get_http(uri).request(request)
-      raise "open MRs #{repo} => HTTP #{response.code}" unless response.code.to_i == 200
-
-      batch = JSON.parse(response.body)
-      mrs.concat(batch)
-      page += 1
-      if batch.length == 100 && page > 5
-        puts "desktop-resolve: WARNING more than 500 open MRs on #{repo}, truncated scan (degraded partial delivery guard)"
-        break
-      end
-      break if batch.length < 100
-    end
-    acc[repo] = mrs
-  end
-rescue StandardError => e
-  puts "desktop-resolve: WARNING open MR scan failed (guard disabled, historical behavior): #{e.message}"
-  nil
-end
-
-def handle_stable_redmine(merged_mrs, version)
-  issue_ids = merged_mrs.flat_map { |mr| SentryRefs.extract(mr['description'].to_s)[:redmine_ids] }.uniq
-  open_mrs_by_repo = fetch_open_mrs_by_repo
+def handle_stable_redmine(commits, version)
+  # No partial delivery guard here: it needs the GitLab API, unreachable from
+  # hosted runners (Net::OpenTimeout, proven 24/11). Degraded to the
+  # historical behavior: status 3 + comment, no cross-repo check.
+  issue_ids = commits.flat_map { |c| SentryRefs.extract(c['message'].to_s)[:redmine_ids] }.uniq
 
   failed = false
   issue_ids.each do |issue_id|
     # Fail-open per ticket: a transient Redmine error must not abort the
     # remaining tickets of the batch.
-    blockers = open_mrs_by_repo ? partial_delivery_blockers(issue_id, open_mrs_by_repo) : []
-    unless blockers.empty?
-      leave_comment_on_redmine_ticket(issue_id, "fix released in stable version #{version}, but partially delivered: the following MRs are still open with Fixes RM-#{issue_id}: #{blockers.join(', ')}. Status unchanged, it will move to status 3 once every MR of the batch is shipped.")
-      puts "desktop-resolve: Redmine ##{issue_id}: partial delivery (#{blockers.join(', ')}), status unchanged"
-      next
-    end
-    leave_comment_on_redmine_ticket(issue_id, "fix released in stable version #{version}")
-    update_redmine_ticket_status(issue_id, 3)
+    redmine_request(issue_id, { 'notes' => "fix released in stable version #{version}" })
+    redmine_request(issue_id, { 'status_id' => 3 })
     puts "desktop-resolve: Redmine ##{issue_id}: comment + status 3 (#{version})"
   rescue StandardError => e
     puts "desktop-resolve: WARNING Redmine ##{issue_id} not processed (fail-open): #{e.message}"
@@ -177,11 +96,19 @@ def handle_stable_redmine(merged_mrs, version)
   failed
 end
 
+# Sentry leg, contained: a Sentry outage becomes a WARN line instead of an
+# abort, so the Redmine leg below still runs (pinnable via stubs in tests).
+def sentry_leg_report(tag, commits)
+  process_sentry_for_release(tag, commits)
+rescue StandardError => e
+  ["[sentry-hook] WARN sentry publish failed (fail-open): #{e.class}: #{e.message}"]
+end
+
 # --- Main --------------------------------------------------------------------
 
 # Returns true when the report contains a warning (for kchat_notify on the
-# workflow side): [sentry-hook] WARN line, cross-project, placeholder,
-# configuration skip, or Redmine per-ticket failures.
+# workflow side): [sentry-hook] WARN line, placeholder, cross-project, or
+# Redmine per-ticket failures.
 def run
   unless sentry_configured?
     puts 'desktop-resolve: SKIP: SENTRY_URL/SENTRY_AUTH_TOKEN not configured'
@@ -204,13 +131,11 @@ def run
     return true
   end
 
-  if GITLAB_ACCESS_TOKEN.to_s.empty?
-    puts 'desktop-resolve: WARNING GITLAB_API_TOKEN missing, Sentry resolution + Redmine bookkeeping skipped'
-    return true
-  end
-
-  merged_mrs = gitlab_merged_mrs_between(from_sha, to_sha)
-  report = process_sentry_for_release(TAG, merged_mrs)
+  commits = commits_between(from_sha, to_sha)
+  puts "desktop-resolve: #{commits.length} commits in range #{from_tag}..#{TAG}"
+  # Contained: a Sentry outage (GET/POST/PUT failing) must not skip the
+  # Redmine leg below (fail-open per leg; the WARN keeps the signal).
+  report = sentry_leg_report(TAG, commits)
   report.each { |line| puts line }
   warned = report.any? { |line| line.include?('WARN') || line.include?('SKIP total') }
 
@@ -219,7 +144,7 @@ def run
       puts 'desktop-resolve: WARNING REDMINE_API_KEY missing, stable Redmine bookkeeping skipped'
       warned = true
     else
-      warned = true if handle_stable_redmine(merged_mrs, TAG)
+      warned = true if handle_stable_redmine(commits, TAG)
     end
   end
   warned
